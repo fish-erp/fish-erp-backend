@@ -60,6 +60,7 @@ export abstract class ProductsRepository {
   abstract findMany(options: FindProductsOptions): Promise<FindProductsResult>;
   abstract findById(id: string): Promise<ProductRecord | null>;
   abstract findByProductCode(productCode: string): Promise<ProductRecord | null>;
+  abstract findCodesByPrefix(prefix: string): Promise<string[]>;
   abstract update(id: string, data: UpdateProductData): Promise<ProductRecord>;
   abstract softDelete(id: string, actorId: string): Promise<void>;
 }

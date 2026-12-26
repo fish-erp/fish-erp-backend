@@ -20,7 +20,7 @@ export class PaymentsService {
       }
       if (invoice.exportStatus !== 'COMPLETED') throw new BadRequestException('Chỉ thu tiền phiếu hoàn tất');
       if (!invoice.customerId) throw new BadRequestException('Phiếu chưa có khách hàng để thu tiền');
-      const total = invoiceTotal(invoice.exportProducts);
+      const total = invoiceTotal(invoice.exportProducts, invoice.shippingFee);
       const paid = invoice.payments.filter(p => !p.reversedAt).reduce((sum,p) => sum.plus(p.amount), new Prisma.Decimal(0));
       const amount = new Prisma.Decimal(input.amount);
       if (amount.lte(0) || amount.gt(total.minus(paid))) throw new BadRequestException('Số tiền thu vượt số còn nợ hoặc không hợp lệ');
@@ -46,7 +46,7 @@ export class PaymentsService {
       await lockInvoice(tx, id);
       const invoice = await tx.exportInvoice.findUniqueOrThrow({ where: { id }, include: { exportProducts: true } });
       if (invoice.exportStatus !== 'COMPLETED') throw new BadRequestException('Chỉ đối soát phiếu hoàn tất');
-      const total = invoiceTotal(invoice.exportProducts);
+      const total = invoiceTotal(invoice.exportProducts, invoice.shippingFee);
       if (new Prisma.Decimal(input.paidAmount).lt(0) || new Prisma.Decimal(input.paidAmount).gt(total)) throw new BadRequestException('Số đã thu không hợp lệ hoặc vượt tổng tiền');
       const customerId = input.customerId ?? invoice.customerId;
       if (new Prisma.Decimal(input.paidAmount).lt(total) && !customerId) throw new BadRequestException('Cần chọn khách để xác nhận nợ cũ');

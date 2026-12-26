@@ -37,6 +37,16 @@ export class ReportsController {
     return reply.send(output);
   }
 
+  @Get('customers.xlsx')
+  @ApiProduces('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  customers(@Res() reply: FastifyReply): FastifyReply {
+    const output = new PassThrough();
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date());
+    this.prepareReply(reply, `bao-cao-cong-no-khach-hang_${today}.xlsx`);
+    void this.reportsService.writeCustomers(output).catch((error: unknown) => output.destroy(error as Error));
+    return reply.send(output);
+  }
+
   private prepareReply(reply: FastifyReply, fileName: string): void {
     reply.header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     reply.header('Content-Disposition', `attachment; filename="${fileName}"`);

@@ -56,6 +56,14 @@ export class PrismaProductsRepository extends ProductsRepository {
     return this.prisma.product.findFirst({ where: { productCode } });
   }
 
+  async findCodesByPrefix(prefix: string): Promise<string[]> {
+    const rows = await this.prisma.product.findMany({
+      where: { productCode: { startsWith: prefix } },
+      select: { productCode: true },
+    });
+    return rows.map((row) => row.productCode);
+  }
+
   async update(id: string, data: UpdateProductData): Promise<ProductRecord> {
     return this.prisma.product.update({ where: { id }, data });
   }

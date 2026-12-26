@@ -3,11 +3,12 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infrastructure/database/prisma/prisma.service.js';
 import { normalizeVietnamPhoneNumber } from '../../common/utils/phone-number.js';
 import { ExportsService } from '../exports/services/exports.service.js';
-import type { CustomerInput, CustomerQuery, CustomerUpdate } from './customers.dto.js';
+import type { AdjustOpeningDebtInput, CustomerInput, CustomerPaymentInput, CustomerQuery, CustomerReversalInput, CustomerUpdate } from './customers.dto.js';
 
 @Injectable()
 export class CustomersService {
   constructor(private readonly prisma: PrismaService, private readonly exports: ExportsService) {}
+
   private fields(input: CustomerInput) {
     let phoneNumber: string | null = null;
     if (input.phoneNumber && input.phoneNumber.trim()) {
@@ -15,15 +16,36 @@ export class CustomersService {
       if (!phoneNumber) throw new BadRequestException('Số điện thoại Việt Nam không hợp lệ');
     }
     if (!input.name.trim()) throw new BadRequestException('Vui lòng nhập tên khách hàng');
-    return { name: input.name.trim(), phoneNumber, address: input.address?.trim() || null };
+    const openingDebt = input.openingDebt !== undefined ? new Prisma.Decimal(input.openingDebt) : undefined;
+    if (openingDebt !== undefined && openingDebt.lt(0)) {
+      throw new BadRequestException('Nợ đầu kỳ không được âm');
+    }
+    return {
+      name: input.name.trim(),
+      phoneNumber,
+      address: input.address?.trim() || null,
+      ...(openingDebt !== undefined ? { openingDebt } : {}),
+      ...(input.openingDebtNote !== undefined ? { openingDebtNote: input.openingDebtNote.trim() || null } : {}),
+    };
   }
+
   async create(input: CustomerInput, actor: string) {
-    try { return await this.prisma.customer.create({ data: { ...this.fields(input), createdBy: actor, updatedBy: actor } }); }
-    catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('SĐT đã có khách hàng. Hãy chọn hồ sơ có sẵn (kể cả đã ngừng sử dụng).');
+    try {
+      const data = await this.prisma.customer.create({
+        data: { ...this.fields(input), createdBy: actor, updatedBy: actor },
+      });
+      return {
+        ...data,
+        openingDebt: Number(data.openingDebt),
+      };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('SĐT đã có khách hàng. Hãy chọn hồ sơ có sẵn (kể cả đã ngừng sử dụng).');
+      }
       throw error;
     }
   }
+
   async update(id: string, input: CustomerUpdate, actor: string) {
     const current = await this.prisma.customer.findUnique({ where: { id } });
     if (!current) throw new NotFoundException('Khách hàng không tồn tại');
@@ -31,22 +53,91 @@ export class CustomersService {
       name: input.name ?? current.name,
       phoneNumber: input.phoneNumber !== undefined ? (input.phoneNumber || undefined) : (current.phoneNumber ?? undefined),
       address: input.address !== undefined ? (input.address ?? undefined) : (current.address ?? undefined),
+      openingDebt: input.openingDebt !== undefined ? input.openingDebt : undefined,
+      openingDebtNote: input.openingDebtNote !== undefined ? input.openingDebtNote : undefined,
     });
-    try { return await this.prisma.customer.update({ where: { id }, data: { ...fields, ...(input.archived !== undefined ? { archived: input.archived } : {}), updatedBy: actor } }); }
-    catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new ConflictException('SĐT đã được sử dụng');
+    try {
+      const data = await this.prisma.customer.update({
+        where: { id },
+        data: { ...fields, ...(input.archived !== undefined ? { archived: input.archived } : {}), updatedBy: actor },
+      });
+      return {
+        ...data,
+        openingDebt: Number(data.openingDebt),
+      };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('SĐT đã được sử dụng');
+      }
       throw error;
     }
   }
+
+  async adjustOpeningDebt(id: string, input: AdjustOpeningDebtInput, actor: string) {
+    const amount = new Prisma.Decimal(input.amount);
+    if (amount.lt(0)) throw new BadRequestException('Số tiền nợ không được âm');
+    if (input.mode === 'ADD' && amount.lte(0)) {
+      throw new BadRequestException('Số tiền nợ cộng thêm phải lớn hơn 0');
+    }
+
+    await this.prisma.$transaction(async tx => {
+      const rows = await tx.$queryRaw<Array<{ id: string; opening_debt: Prisma.Decimal; opening_debt_note: string | null }>>(
+        Prisma.sql`SELECT id, opening_debt, opening_debt_note FROM fish_erp.customer WHERE id = ${id}::uuid FOR UPDATE`,
+      );
+      const current = rows[0];
+      if (!current) throw new NotFoundException('Khách hàng không tồn tại');
+
+      const nextDebt = input.mode === 'ADD'
+        ? new Prisma.Decimal(current.opening_debt).plus(amount)
+        : amount;
+      const incomingNote = input.note?.trim();
+      let nextNote = current.opening_debt_note;
+      if (incomingNote) {
+        if (input.mode === 'ADD' && current.opening_debt_note) {
+          nextNote = `${current.opening_debt_note} | ${incomingNote}`.slice(0, 500);
+        } else {
+          nextNote = incomingNote.slice(0, 500);
+        }
+      }
+
+      await tx.customer.update({
+        where: { id },
+        data: {
+          openingDebt: nextDebt,
+          openingDebtNote: nextNote,
+          updatedBy: actor,
+        },
+      });
+    });
+
+    return this.detail(id, { page: 1, limit: 10 });
+  }
+
   async list(query: CustomerQuery) {
     const search = query.search?.trim();
-    const rows = await this.prisma.$queryRaw<Array<{ id: string; name: string; phoneNumber: string | null; address: string | null; archived: boolean; totalPurchased: Prisma.Decimal; totalPaid: Prisma.Decimal; outstandingAmount: Prisma.Decimal; advanceAmount: Prisma.Decimal; total: bigint }>>(Prisma.sql`
+    const rows = await this.prisma.$queryRaw<Array<{
+      id: string;
+      name: string;
+      phoneNumber: string | null;
+      address: string | null;
+      openingDebt: Prisma.Decimal;
+      openingDebtNote: string | null;
+      archived: boolean;
+      totalPurchased: Prisma.Decimal;
+      totalPaid: Prisma.Decimal;
+      outstandingAmount: Prisma.Decimal;
+      advanceAmount: Prisma.Decimal;
+      total: bigint;
+    }>>(Prisma.sql`
       WITH summary AS (
-        SELECT c.id, c.name, c.phone_number AS "phoneNumber", c.address, c.archived,
+        SELECT c.id, c.name, c.phone_number AS "phoneNumber", c.address,
+          COALESCE(c.opening_debt, 0) AS "openingDebt",
+          c.opening_debt_note AS "openingDebtNote",
+          c.archived,
           COALESCE(purchases.amount, 0) AS "totalPurchased",
           COALESCE(payments.amount, 0) AS "totalPaid",
-          GREATEST(0, COALESCE(purchases.amount, 0) - COALESCE(payments.amount, 0)) AS "outstandingAmount",
-          GREATEST(0, COALESCE(payments.amount, 0) - COALESCE(purchases.amount, 0)) AS "advanceAmount"
+          GREATEST(0, COALESCE(c.opening_debt, 0) + COALESCE(purchases.amount, 0) - COALESCE(payments.amount, 0)) AS "outstandingAmount",
+          GREATEST(0, COALESCE(payments.amount, 0) - (COALESCE(c.opening_debt, 0) + COALESCE(purchases.amount, 0))) AS "advanceAmount"
         FROM fish_erp.customer c
         LEFT JOIN LATERAL (
           SELECT SUM(inv.total) AS amount
@@ -78,6 +169,8 @@ export class CustomersService {
         name: r.name,
         phoneNumber: r.phoneNumber,
         address: r.address,
+        openingDebt: Number(r.openingDebt),
+        openingDebtNote: r.openingDebtNote,
         archived: r.archived,
         totalPurchased: Number(r.totalPurchased),
         totalPaid: Number(r.totalPaid),
@@ -109,10 +202,12 @@ export class CustomersService {
       }),
     ]);
 
+    const openingDebt = Number(customer.openingDebt ?? 0);
     const totalPurchased = Number(purchasesAgg[0]?.total ?? 0);
+    const totalReceivable = openingDebt + totalPurchased;
     const totalPaid = Number(paymentsAgg._sum.amount ?? 0);
-    const outstandingAmount = Math.max(0, totalPurchased - totalPaid);
-    const advanceAmount = Math.max(0, totalPaid - totalPurchased);
+    const outstandingAmount = Math.max(0, totalReceivable - totalPaid);
+    const advanceAmount = Math.max(0, totalPaid - totalReceivable);
 
     const [exportList, payments] = await Promise.all([
       this.exports.findMany({ customerId: id, page: query.page, limit: query.limit }),
@@ -124,6 +219,8 @@ export class CustomersService {
 
     return {
       ...customer,
+      openingDebt,
+      openingDebtNote: customer.openingDebtNote,
       totalPurchased,
       totalPaid,
       outstandingAmount,
@@ -144,7 +241,7 @@ export class CustomersService {
     };
   }
 
-  async addPayment(customerId: string, input: import('./customers.dto.js').CustomerPaymentInput, actorId: string) {
+  async addPayment(customerId: string, input: CustomerPaymentInput, actorId: string) {
     const amount = new Prisma.Decimal(input.amount);
     if (amount.lte(0)) throw new BadRequestException('Số tiền thu phải lớn hơn 0');
     if (input.paidAt && new Date(input.paidAt).getTime() > Date.now()) throw new BadRequestException('Ngày thu không được ở tương lai');
@@ -177,7 +274,7 @@ export class CustomersService {
     return this.detail(customerId, { page: 1, limit: 10 });
   }
 
-  async reversePayment(customerId: string, paymentId: string, input: import('./customers.dto.js').CustomerReversalInput, actorId: string) {
+  async reversePayment(customerId: string, paymentId: string, input: CustomerReversalInput, actorId: string) {
     if (!input.reason.trim()) throw new BadRequestException('Cần lý do hoàn/đảo khoản thu');
 
     await this.prisma.$transaction(async tx => {

@@ -4,10 +4,11 @@ import { IsEnum, IsNumber, IsOptional, IsString, Min, MaxLength } from 'class-va
 import { ProductStatus, ProductType } from '../../../common/domain/enums.js';
 
 export class CreateProductDto {
-  @ApiProperty({ example: 'SP-0001', description: 'Mã sản phẩm nội bộ' })
+  @ApiPropertyOptional({ example: 'SP-0001', description: 'Mã sản phẩm nội bộ (tự động tạo nếu để trống)' })
+  @IsOptional()
   @IsString()
   @MaxLength(50)
-  productCode!: string;
+  productCode?: string;
 
   @ApiProperty({ example: 'Thức ăn cá koi cao cấp' })
   @IsString()

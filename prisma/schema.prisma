@@ -356,6 +356,8 @@ model Customer {
   name String @db.VarChar(120)
   phoneNumber String? @unique @map("phone_number") @db.VarChar(20)
   address String? @db.VarChar(500)
+  openingDebt     Decimal @default(0) @map("opening_debt") @db.Decimal(18, 2)
+  openingDebtNote String? @map("opening_debt_note") @db.VarChar(500)
   archived Boolean @default(false)
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
