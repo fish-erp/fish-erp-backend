@@ -179,9 +179,9 @@ export class ExportsService {
       this.prisma.exportInvoice.count({ where }),
     ]);
     const customerIds = items.map((i) => i.customerId).filter((id): id is string => Boolean(id));
-    const fifoMap = await this.getFifoMapForCustomerIds(customerIds);
+    const [fifoMap, debtMap] = await Promise.all([this.getFifoMapForCustomerIds(customerIds), this.getCustomerDebtMap(customerIds)]);
     return {
-      data: items.map((item) => this.toResponse(item, fifoMap)),
+      data: items.map((item) => this.toResponse(item, fifoMap, debtMap)),
       meta: {
         page: query.page,
         limit: query.limit,
@@ -198,8 +198,8 @@ export class ExportsService {
     });
     if (!invoice) throw new NotFoundException('Phiếu xuất hàng không tồn tại');
     const customerIds = invoice.customerId ? [invoice.customerId] : [];
-    const fifoMap = await this.getFifoMapForCustomerIds(customerIds);
-    return this.toResponse(invoice, fifoMap);
+    const [fifoMap, debtMap] = await Promise.all([this.getFifoMapForCustomerIds(customerIds), this.getCustomerDebtMap(customerIds)]);
+    return this.toResponse(invoice, fifoMap, debtMap);
   }
 
   async update(id: string, input: UpdateExportDto, actorId: string): Promise<ExportResponseDto> {
@@ -426,17 +426,20 @@ export class ExportsService {
       ),
       invoice_fifo AS (
         SELECT it.id, it.customer_id, it.invoice_total,
-          COALESCE(SUM(it.invoice_total) OVER (
+          COALESCE(c.opening_debt, 0) + COALESCE(SUM(it.invoice_total) OVER (
             PARTITION BY it.customer_id 
             ORDER BY it.created_at ASC, it.id ASC
             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
           ), 0) AS prev_cum
         FROM invoice_totals it
+        JOIN fish_erp.customer c ON c.id = it.customer_id
       )
       SELECT f.id,
         GREATEST(0, LEAST(f.invoice_total, COALESCE(cp.total_paid, 0) - f.prev_cum)) AS allocated_paid,
         GREATEST(0, f.invoice_total - GREATEST(0, LEAST(f.invoice_total, COALESCE(cp.total_paid, 0) - f.prev_cum))) AS outstanding
       FROM invoice_fifo f
+
+
       LEFT JOIN customer_payments cp ON cp.customer_id = f.customer_id
     `);
 
@@ -446,9 +449,54 @@ export class ExportsService {
     return map;
   }
 
+  async getCustomerDebtMap(customerIds: string[]) {
+    const validIds = Array.from(new Set(customerIds.filter(Boolean)));
+    const map = new Map<string, { openingDebt: number; totalDebt: number; advanceAmount: number }>();
+    if (!validIds.length) return map;
+
+    const rows = await this.prisma.$queryRaw<Array<{
+      id: string;
+      opening_debt: Prisma.Decimal;
+      total_debt: Prisma.Decimal;
+      advance_amount: Prisma.Decimal;
+    }>>(Prisma.sql`
+      SELECT c.id,
+        COALESCE(c.opening_debt, 0) AS opening_debt,
+        GREATEST(0, COALESCE(c.opening_debt, 0) + COALESCE(purchases.amount, 0) - COALESCE(payments.amount, 0)) AS total_debt,
+        GREATEST(0, COALESCE(payments.amount, 0) - (COALESCE(c.opening_debt, 0) + COALESCE(purchases.amount, 0))) AS advance_amount
+      FROM fish_erp.customer c
+      LEFT JOIN LATERAL (
+        SELECT SUM(inv.total) AS amount
+        FROM (
+          SELECT COALESCE(SUM(ep.unit_price * ep.export_quantity), 0) + COALESCE(ei.shipping_fee, 0) AS total
+          FROM fish_erp.export_invoice ei
+          JOIN fish_erp.export_product ep ON ep.export_invoice_id = ei.id
+          WHERE ei.customer_id = c.id AND ei."exportStatus" = 'COMPLETED' AND ei.delete_at IS NULL
+          GROUP BY ei.id, ei.shipping_fee
+        ) inv
+      ) purchases ON true
+      LEFT JOIN LATERAL (
+        SELECT SUM(cp.amount) AS amount
+        FROM fish_erp.customer_payment cp
+        WHERE cp.customer_id = c.id AND cp.reversed_at IS NULL
+      ) payments ON true
+      WHERE c.id IN (${Prisma.join(validIds.map(id => Prisma.sql`${id}::uuid`))})
+    `);
+
+    for (const r of rows) {
+      map.set(r.id, {
+        openingDebt: Number(r.opening_debt),
+        totalDebt: Number(r.total_debt),
+        advanceAmount: Number(r.advance_amount),
+      });
+    }
+    return map;
+  }
+
   private toResponse(
     invoice: ExportInvoiceRecord,
     fifoMap?: Map<string, { allocatedPaid: number; outstanding: number }>,
+    debtMap?: Map<string, { openingDebt: number; totalDebt: number; advanceAmount: number }>,
   ): ExportResponseDto {
     const items: ExportItemResponseDto[] = invoice.exportProducts.map((item) => {
       const origPrice = item.originalPrice !== null && item.originalPrice !== undefined
@@ -510,6 +558,14 @@ export class ExportsService {
       ? 'PARTIAL'
       : 'UNPAID';
 
+    const customerDebt = invoice.customerId ? debtMap?.get(invoice.customerId) : undefined;
+    const customerTotalDebt = customerDebt ? customerDebt.totalDebt : (isCompleted ? outstandingNum : 0);
+    const customerAdvanceAmount = customerDebt ? customerDebt.advanceAmount : 0;
+    const openingDebt = customerDebt ? customerDebt.openingDebt : 0;
+    const previousDebt = isCompleted
+      ? Math.max(0, customerTotalDebt - outstandingNum)
+      : customerTotalDebt;
+
     return {
       customerId: invoice.customerId,
       reconciliationNote: null,
@@ -517,6 +573,10 @@ export class ExportsService {
       plannedPaidAmount: invoice.paidAmount ? Number(invoice.paidAmount) : null,
       paidAmount: isCompleted ? paidNum : null,
       outstandingAmount: isCompleted ? outstandingNum : null,
+      previousDebt,
+      customerTotalDebt,
+      customerAdvanceAmount,
+      openingDebt,
       paymentStatus,
       payments: (invoice.payments ?? []).map(p => ({ id: p.id, amount: p.amount.toNumber(), note: p.note, paidAt: p.paidAt, createdBy: p.createdBy, reversedAt: p.reversedAt, reversalReason: p.reversalReason })),
       id: invoice.id,

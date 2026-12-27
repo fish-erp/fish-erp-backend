@@ -12,8 +12,12 @@ export class ProductsService {
   constructor(private readonly productsRepository: ProductsRepository) {}
 
   async create(input: CreateProductDto, actorId: string): Promise<ProductResponseDto> {
-    const productCode = input.productCode.trim();
-    await this.ensureProductCodeAvailable(productCode);
+    const type = input.type ?? ProductType.UNKNOWN;
+    const rawCode = input.productCode?.trim();
+    const productCode = rawCode || (await this.generateProductCode(type));
+    if (rawCode) {
+      await this.ensureProductCodeAvailable(productCode);
+    }
 
     const product = await this.productsRepository.create({
       productCode,
@@ -95,6 +99,27 @@ export class ProductsService {
     if (await this.productsRepository.findByProductCode(productCode)) {
       throw new ConflictException('Product code is already in use');
     }
+  }
+
+  private async generateProductCode(type: ProductType): Promise<string> {
+    const prefix =
+      type === ProductType.MEDICINE ? 'TH' : type === ProductType.FEED ? 'DA' : 'SP';
+    const existingCodes = await this.productsRepository.findCodesByPrefix(`${prefix}-`);
+    const pattern = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+    let maxNumber = 0;
+    for (const code of existingCodes) {
+      const match = pattern.exec(code.trim());
+      if (match?.[1]) {
+        const num = Number.parseInt(match[1], 10);
+        if (num > maxNumber) maxNumber = num;
+      }
+    }
+    const padLength = prefix === 'SP' ? 4 : 2;
+    let next = maxNumber + 1;
+    while (await this.productsRepository.findByProductCode(`${prefix}-${String(next).padStart(padLength, '0')}`)) {
+      next += 1;
+    }
+    return `${prefix}-${String(next).padStart(padLength, '0')}`;
   }
 
   private toResponse(product: ProductRecord): ProductResponseDto {

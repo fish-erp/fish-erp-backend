@@ -5,7 +5,7 @@ import { Roles } from '../auth/decorators/roles.decorator.js';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../auth/guards/roles.guard.js';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.js';
-import { CustomerInput, CustomerPaymentInput, CustomerQuery, CustomerReversalInput, CustomerUpdate } from './customers.dto.js';
+import { AdjustOpeningDebtInput, CustomerInput, CustomerPaymentInput, CustomerQuery, CustomerReversalInput, CustomerUpdate } from './customers.dto.js';
 import { CustomersService } from './customers.service.js';
 
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -32,6 +32,15 @@ export class CustomersController {
   @Patch(':id')
   update(@Param('id', ParseUUIDPipe) id: string, @Body() input: CustomerUpdate, @CurrentUser() actor: AuthenticatedUser) {
     return this.service.update(id, input, actor.id);
+  }
+
+  @Post(':id/opening-debt')
+  adjustOpeningDebt(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() input: AdjustOpeningDebtInput,
+    @CurrentUser() actor: AuthenticatedUser,
+  ) {
+    return this.service.adjustOpeningDebt(id, input, actor.id);
   }
 
   @Post(':id/payments')
